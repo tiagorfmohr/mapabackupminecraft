@@ -3,7 +3,8 @@
 Aplicativo para Windows, feito em Python, que faz backup dos mapas (mundos) do **Minecraft Java** compactando cada um em um arquivo **ZIP** com a data no nome.
 
 <!-- Adicione aqui uma captura de tela do app: ![Tela do Backup Minecraft](docs/screenshot.png) -->
-https://github.com/tiagorfmohr/mapabackupminecraft/blob/main/Captura%20de%20tela%202026-12-06%20175205.png
+
+![Imagem1]([https://github.com/user-attachments/assets/403ca6f6-2855-47b1-a9f3-8181677765d5](https://github.com/tiagorfmohr/mapabackupminecraft/blob/main/Captura%20de%20tela%202026-12-06%20175205.png))
 
 ## Funcionalidades
 
