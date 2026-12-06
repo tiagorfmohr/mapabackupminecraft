@@ -23,14 +23,6 @@ Aplicativo para Windows, feito em Python, que faz backup dos mapas (mundos) do *
 - Python 3.9 ou superior (testado com Python 3.13)
 - [customtkinter](https://pypi.org/project/customtkinter/)
 
-## Instalação
-
-```bash
-git clone https://github.com/SEU-USUARIO/SEU-REPOSITORIO.git
-cd SEU-REPOSITORIO
-python -m pip install customtkinter
-```
-
 ## Como usar
 
 ```bash
