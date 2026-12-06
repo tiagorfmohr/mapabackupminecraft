@@ -1,0 +1,478 @@
+"""
+Backup Minecraft - compacta mapas (pastas de saves) em ZIP.
+
+- Origem padrão: %APPDATA%\\.minecraft\\saves  (usa a variável do Windows, funciona para qualquer usuário)
+- Destino padrão: primeiro disco fixo que não seja o do sistema (ex.: D:\\)
+- Nome do ZIP: "<nome da pasta do mapa> dd-mm-aaaa.zip"  (ex.: Tiago Mapa 27-09-2026.zip)
+- Os caminhos e o tema ficam salvos em %APPDATA%\\BackupMinecraft\\config.json
+
+Requer:  pip install customtkinter
+"""
+
+import ctypes
+import json
+import os
+import queue
+import string
+import threading
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+
+CONFIG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "BackupMinecraft"
+CONFIG_ARQ = CONFIG_DIR / "config.json"
+
+# Cores (verde estilo grama do Minecraft)
+VERDE = "#4C9A2A"
+VERDE_HOVER = "#3B7A20"
+TEXTO_SUAVE = ("gray35", "gray65")
+
+
+# ----------------------------------------------------------------------------
+# Caminhos padrão e configuração
+# ----------------------------------------------------------------------------
+def origem_padrao() -> str:
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return str(Path(appdata) / ".minecraft" / "saves")
+
+
+def detectar_disco_secundario() -> str:
+    """Devolve a raiz do primeiro disco fixo que não é o do sistema (ex.: 'D:\\')."""
+    try:
+        sistema = os.environ.get("SYSTEMDRIVE", "C:").upper()[0]
+        mascara = ctypes.windll.kernel32.GetLogicalDrives()
+        for i, letra in enumerate(string.ascii_uppercase):
+            if mascara & (1 << i) and letra != sistema:
+                raiz = f"{letra}:\\"
+                if ctypes.windll.kernel32.GetDriveTypeW(raiz) == 3:  # 3 = disco fixo
+                    return raiz
+    except Exception:
+        pass
+    # Plano B: D:\ se existir, senão a pasta do usuário
+    return "D:\\" if os.path.exists("D:\\") else str(Path.home())
+
+
+def carregar_config() -> dict:
+    padrao = {
+        "origem": origem_padrao(),
+        "destino": detectar_disco_secundario(),
+        "tema": "dark",
+    }
+    try:
+        with open(CONFIG_ARQ, "r", encoding="utf-8") as f:
+            salvo = json.load(f)
+        padrao.update({k: v for k, v in salvo.items() if k in padrao and v})
+    except (OSError, ValueError):
+        pass
+    return padrao
+
+
+def salvar_config(origem: str, destino: str, tema: str) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(CONFIG_ARQ, "w", encoding="utf-8") as f:
+            json.dump(
+                {"origem": origem, "destino": destino, "tema": tema},
+                f,
+                indent=2,
+                ensure_ascii=False,
+            )
+    except OSError as e:
+        messagebox.showwarning("Aviso", f"Não foi possível salvar as configurações:\n{e}")
+
+
+# ----------------------------------------------------------------------------
+# Compactação
+# ----------------------------------------------------------------------------
+def nome_zip_livre(destino: Path, nome_pasta: str) -> Path:
+    """'<nome> dd-mm-aaaa.zip'; se já existir, acrescenta ' (2)', ' (3)'..."""
+    data = datetime.now().strftime("%d-%m-%Y")
+    base = f"{nome_pasta} {data}"
+    arq = destino / f"{base}.zip"
+    n = 2
+    while arq.exists():
+        arq = destino / f"{base} ({n}).zip"
+        n += 1
+    return arq
+
+
+def contar_arquivos(pasta: Path) -> int:
+    return sum(len(arquivos) for _, _, arquivos in os.walk(pasta))
+
+
+def compactar_mundo(pasta: Path, destino: Path, fila: queue.Queue) -> Path:
+    arq_zip = nome_zip_livre(destino, pasta.name)
+    try:
+        with zipfile.ZipFile(arq_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for raiz, dirs, arquivos in os.walk(pasta):
+                rel_raiz = Path(raiz).relative_to(pasta.parent)
+                if not dirs and not arquivos:
+                    zf.write(raiz, str(rel_raiz) + "/")  # mantém pastas vazias
+                for nome in arquivos:
+                    caminho = Path(raiz) / nome
+                    try:
+                        zf.write(caminho, rel_raiz / nome)
+                    except OSError as e:
+                        fila.put(("log", f"  ! ignorado (em uso?): {caminho.name} - {e}"))
+                    fila.put(("passo", 1))
+    except Exception:
+        if arq_zip.exists():
+            arq_zip.unlink()  # não deixa ZIP incompleto
+        raise
+    return arq_zip
+
+
+# ----------------------------------------------------------------------------
+# Interface
+# ----------------------------------------------------------------------------
+class App(ctk.CTk):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.title("Backup Minecraft")
+        self.geometry("760x840")
+        self.minsize(680, 720)
+
+        self.var_origem = ctk.StringVar(value=cfg["origem"])
+        self.var_destino = ctk.StringVar(value=cfg["destino"])
+        self.var_tema_escuro = ctk.BooleanVar(value=cfg["tema"] != "light")
+        self.var_todos = ctk.BooleanVar(value=False)
+
+        self.fila: queue.Queue = queue.Queue()
+        self.mundos: list[str] = []
+        self.vars: dict[str, ctk.BooleanVar] = {}
+        self.ocupado = False
+        self.total = 1
+        self.feito = 0
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+
+        self._montar_tela()
+        self.atualizar_lista()
+        self.protocol("WM_DELETE_WINDOW", self.fechar)
+        self.after(100, self._processar_fila)
+
+    # ---- layout -----------------------------------------------------------
+    def _card(self, linha: int) -> ctk.CTkFrame:
+        card = ctk.CTkFrame(self, corner_radius=14, fg_color=("white", "gray17"))
+        card.grid(row=linha, column=0, sticky="nsew", padx=20, pady=8)
+        return card
+
+    def _montar_tela(self):
+        negrito = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
+
+        # --- cabeçalho ---
+        cab = ctk.CTkFrame(self, fg_color="transparent")
+        cab.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 6))
+        cab.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            cab,
+            text="Backup Minecraft",
+            font=ctk.CTkFont(family="Segoe UI", size=28, weight="bold"),
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            cab,
+            text="Compacte seus mapas em ZIP, com a data no nome.",
+            text_color=TEXTO_SUAVE,
+        ).grid(row=1, column=0, sticky="w")
+        ctk.CTkSwitch(
+            cab,
+            text="Modo escuro",
+            variable=self.var_tema_escuro,
+            command=self._trocar_tema,
+            progress_color=VERDE,
+        ).grid(row=0, column=1, rowspan=2, sticky="e")
+
+        # --- card: pastas ---
+        card = self._card(1)
+        card.grid_columnconfigure(0, weight=1)
+        self._campo_pasta(card, 0, "Pasta dos mapas", self.var_origem, self.escolher_origem)
+        self._campo_pasta(card, 2, "Salvar backup em", self.var_destino, self.escolher_destino)
+
+        # --- card: lista de mapas ---
+        card = self._card(2)
+        card.grid_columnconfigure(0, weight=1)
+        card.grid_rowconfigure(1, weight=1)
+
+        topo = ctk.CTkFrame(card, fg_color="transparent")
+        topo.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 4))
+        topo.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(topo, text="Mapas encontrados", font=negrito).grid(row=0, column=0, sticky="w")
+        self.lbl_contagem = ctk.CTkLabel(topo, text="", text_color=TEXTO_SUAVE)
+        self.lbl_contagem.grid(row=0, column=1, sticky="w", padx=12)
+        ctk.CTkCheckBox(
+            topo,
+            text="Selecionar todos",
+            variable=self.var_todos,
+            command=self._selecionar_todos,
+            fg_color=VERDE,
+            hover_color=VERDE_HOVER,
+        ).grid(row=0, column=2, padx=(0, 10))
+        ctk.CTkButton(
+            topo,
+            text="Atualizar",
+            width=90,
+            height=30,
+            fg_color="transparent",
+            border_width=2,
+            text_color=("gray10", "gray90"),
+            hover_color=("gray85", "gray25"),
+            command=self.atualizar_lista,
+        ).grid(row=0, column=3)
+
+        self.area_mapas = ctk.CTkScrollableFrame(
+            card, corner_radius=10, fg_color=("gray95", "gray14"), height=160
+        )
+        self.area_mapas.grid(row=1, column=0, sticky="nsew", padx=16, pady=(4, 14))
+
+        # --- card: backup / progresso / log ---
+        card = self._card(3)
+        card.grid_columnconfigure(0, weight=1)
+
+        linha = ctk.CTkFrame(card, fg_color="transparent")
+        linha.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
+        linha.grid_columnconfigure(0, weight=1)
+        self.btn_backup = ctk.CTkButton(
+            linha,
+            text="Fazer backup",
+            height=46,
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            fg_color=VERDE,
+            hover_color=VERDE_HOVER,
+            command=self.backup_selecionados,
+            state="disabled",
+        )
+        self.btn_backup.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ctk.CTkButton(
+            linha,
+            text="Abrir destino",
+            height=46,
+            width=140,
+            fg_color="transparent",
+            border_width=2,
+            text_color=("gray10", "gray90"),
+            hover_color=("gray85", "gray25"),
+            command=self.abrir_destino,
+        ).grid(row=0, column=1)
+
+        self.barra = ctk.CTkProgressBar(card, height=12, progress_color=VERDE)
+        self.barra.set(0)
+        self.barra.grid(row=1, column=0, sticky="ew", padx=16)
+
+        self.lbl_status = ctk.CTkLabel(card, text="Pronto.", anchor="w", text_color=TEXTO_SUAVE)
+        self.lbl_status.grid(row=2, column=0, sticky="ew", padx=18, pady=(4, 0))
+
+        self.log = ctk.CTkTextbox(
+            card,
+            height=130,
+            wrap="word",
+            font=ctk.CTkFont(family="Consolas", size=12),
+        )
+        self.log.grid(row=3, column=0, sticky="ew", padx=16, pady=(6, 16))
+        self.log.configure(state="disabled")
+
+    def _campo_pasta(self, pai, linha: int, rotulo: str, var, comando):
+        pai.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            pai, text=rotulo, font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
+        ).grid(row=linha, column=0, columnspan=2, sticky="w", padx=16, pady=(14 if linha == 0 else 4, 0))
+        ctk.CTkEntry(pai, textvariable=var, height=36).grid(
+            row=linha + 1, column=0, sticky="ew", padx=(16, 8), pady=(4, 12)
+        )
+        ctk.CTkButton(
+            pai,
+            text="Escolher...",
+            width=110,
+            height=36,
+            fg_color=VERDE,
+            hover_color=VERDE_HOVER,
+            command=comando,
+        ).grid(row=linha + 1, column=1, padx=(0, 16), pady=(4, 12))
+
+    # ---- tema -------------------------------------------------------------
+    def _tema_atual(self) -> str:
+        return "dark" if self.var_tema_escuro.get() else "light"
+
+    def _trocar_tema(self):
+        ctk.set_appearance_mode(self._tema_atual())
+        self.salvar()
+
+    # ---- pastas -----------------------------------------------------------
+    def escolher_origem(self):
+        pasta = filedialog.askdirectory(
+            title="Escolha a pasta dos mapas",
+            initialdir=self.var_origem.get() if os.path.isdir(self.var_origem.get()) else None,
+        )
+        if pasta:
+            self.var_origem.set(os.path.normpath(pasta))
+            self.salvar()
+            self.atualizar_lista()
+
+    def escolher_destino(self):
+        pasta = filedialog.askdirectory(
+            title="Escolha onde salvar os backups",
+            initialdir=self.var_destino.get() if os.path.isdir(self.var_destino.get()) else None,
+        )
+        if pasta:
+            self.var_destino.set(os.path.normpath(pasta))
+            self.salvar()
+
+    def abrir_destino(self):
+        destino = self.var_destino.get().strip()
+        if os.path.isdir(destino):
+            os.startfile(destino)
+        else:
+            messagebox.showinfo("Backup Minecraft", "A pasta de destino ainda não existe.")
+
+    def salvar(self):
+        salvar_config(self.var_origem.get().strip(), self.var_destino.get().strip(), self._tema_atual())
+
+    # ---- lista de mapas ---------------------------------------------------
+    def atualizar_lista(self):
+        for w in self.area_mapas.winfo_children():
+            w.destroy()
+        self.vars = {}
+        self.mundos = []
+
+        origem = Path(self.var_origem.get().strip())
+        if origem.is_dir():
+            self.mundos = sorted((p.name for p in origem.iterdir() if p.is_dir()), key=str.lower)
+
+        if not self.mundos:
+            ctk.CTkLabel(
+                self.area_mapas,
+                text="Nenhum mapa encontrado nesta pasta.",
+                text_color=TEXTO_SUAVE,
+            ).pack(pady=20)
+        for nome in self.mundos:
+            var = ctk.BooleanVar(value=False)
+            self.vars[nome] = var
+            ctk.CTkCheckBox(
+                self.area_mapas,
+                text=nome,
+                variable=var,
+                command=self._atualizou_selecao,
+                fg_color=VERDE,
+                hover_color=VERDE_HOVER,
+            ).pack(anchor="w", padx=10, pady=5)
+        self._atualizou_selecao()
+
+    def _selecionar_todos(self):
+        marcado = self.var_todos.get()
+        for var in self.vars.values():
+            var.set(marcado)
+        self._atualizou_selecao()
+
+    def _atualizou_selecao(self):
+        n = sum(1 for v in self.vars.values() if v.get())
+        total = len(self.vars)
+        self.lbl_contagem.configure(text=f"{n} de {total} selecionado(s)")
+        self.var_todos.set(total > 0 and n == total)
+        self._atualizar_botao()
+
+    def _atualizar_botao(self):
+        n = sum(1 for v in self.vars.values() if v.get())
+        if self.ocupado:
+            self.btn_backup.configure(text="Compactando...", state="disabled")
+        elif n:
+            self.btn_backup.configure(text=f"Fazer backup ({n})", state="normal")
+        else:
+            self.btn_backup.configure(text="Fazer backup", state="disabled")
+
+    # ---- backup -----------------------------------------------------------
+    def backup_selecionados(self):
+        nomes = [n for n, v in self.vars.items() if v.get()]
+        if not nomes or self.ocupado:
+            return
+        origem = Path(self.var_origem.get().strip())
+        destino = Path(self.var_destino.get().strip())
+        if not origem.is_dir():
+            messagebox.showerror("Erro", f"A pasta de origem não existe:\n{origem}")
+            return
+        self.salvar()
+        self.ocupado = True
+        self._atualizar_botao()
+        self.barra.set(0)
+        self.total, self.feito = 1, 0
+        self.lbl_status.configure(text="Preparando...")
+        self._log(f"Iniciando backup de {len(nomes)} mapa(s)...")
+        threading.Thread(target=self._trabalho, args=(origem, destino, nomes), daemon=True).start()
+
+    def _trabalho(self, origem: Path, destino: Path, nomes: list[str]):
+        ok, falhas = 0, 0
+        try:
+            destino.mkdir(parents=True, exist_ok=True)
+            total = sum(contar_arquivos(origem / n) for n in nomes)
+            self.fila.put(("maximo", max(total, 1)))
+            for nome in nomes:
+                self.fila.put(("status", f"Compactando: {nome}"))
+                self.fila.put(("log", f"Compactando: {nome}"))
+                try:
+                    arq = compactar_mundo(origem / nome, destino, self.fila)
+                    self.fila.put(("log", f"  OK -> {arq}"))
+                    ok += 1
+                except Exception as e:
+                    self.fila.put(("log", f"  ERRO em '{nome}': {e}"))
+                    falhas += 1
+        except Exception as e:
+            self.fila.put(("log", f"ERRO: {e}"))
+            falhas += 1
+        self.fila.put(("fim", ok, falhas))
+
+    def _processar_fila(self):
+        passos = 0
+        fim = None
+        try:
+            while True:
+                msg = self.fila.get_nowait()
+                tipo = msg[0]
+                if tipo == "log":
+                    self._log(msg[1])
+                elif tipo == "status":
+                    self.lbl_status.configure(text=msg[1])
+                elif tipo == "maximo":
+                    self.total, self.feito = msg[1], 0
+                elif tipo == "passo":
+                    passos += msg[1]
+                elif tipo == "fim":
+                    fim = msg
+        except queue.Empty:
+            pass
+
+        if passos:
+            self.feito += passos
+            self.barra.set(min(self.feito / self.total, 1))
+
+        if fim:
+            _, ok, falhas = fim
+            self.ocupado = False
+            self._atualizar_botao()
+            self.barra.set(1 if falhas == 0 else self.barra.get())
+            self.lbl_status.configure(text=f"Concluído: {ok} com sucesso, {falhas} com erro.")
+            self._log(f"Concluído: {ok} com sucesso, {falhas} com erro.")
+            if falhas == 0:
+                messagebox.showinfo("Backup Minecraft", "Backup concluído!")
+            else:
+                messagebox.showwarning("Backup Minecraft", "Backup terminou com erros. Veja o log.")
+
+        self.after(100, self._processar_fila)
+
+    def _log(self, texto: str):
+        self.log.configure(state="normal")
+        self.log.insert("end", texto + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def fechar(self):
+        self.salvar()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    config = carregar_config()
+    ctk.set_appearance_mode(config["tema"])
+    ctk.set_default_color_theme("green")
+    App(config).mainloop()
